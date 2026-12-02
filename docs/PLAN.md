@@ -79,8 +79,8 @@ What the upstream client does today, and what we do:
 | Client behaviour (source) | Our integration | Client change? |
 | --- | --- | --- |
 | Server URL is `document.baseURI + "/.fs"` (`client/client.ts:526`). The service worker uses its own location (`client/service_worker.ts:66,381`). The server renders `<base href="{host_prefix}/">` (`client/html/index.html:9`). | Each space is served at prefix `/accounts/{accountId}/spaces/{spaceId}`, with `host_url_prefix` set to it. | **No** |
-| Browser auth is **cookie-only**. A Bearer token is only for embedders and is read once (`client/client.ts:538-542`). Service-worker sync passes no token (`client/service_worker.ts:397`). `EventSource` cannot send headers. | Session is an HttpOnly cookie on the space origin (§4). | **No** |
-| On `401`, the client follows the `Location` header (`client/spaces/http_space_primitives.ts:196-206`). | Our server answers `401` + `Location: <shell login URL>?return=<space URL>`. The shell refreshes the Authress session and redirects back. | **No** |
+| Browser auth is **cookie-only**. A Bearer token is only for embedders and is read once (`client/client.ts:538-542`). Service-worker sync passes no token (`client/service_worker.ts:397`). `EventSource` cannot send headers. | The Authress SDK's own `authorization` cookie, which the browser sends automatically on same-host requests (§4). | **No** |
+| On `401`, the client follows the `Location` header (`client/spaces/http_space_primitives.ts:196-206`). | Our server answers `401` + `Location: /a/login?redirect=<space path>`. That is the SES `LoginView` flow (§4). | **No** |
 | Live changes come from `/.events` SSE (`client/realtime_events.ts`). Without it, the client re-probes every 60 s, and the service worker syncs every **20 s** (`client/service_worker/sync_engine.ts:25`). | Phase 1: `/.events` returns `404` → polling. Phase 2: decide between WebSocket push (client change) and a streaming endpoint (§10, B8). | Phase 2 only |
 | File bodies go over `GET` / `PUT /.fs/<path>` (`client/spaces/http_space_primitives.ts:325,361`), from both the editor and the service worker (same class). | Required: presigned S3 (decision 13). Contract below. | **Yes — `HttpSpacePrimitives.readFile` and `writeFile` only** |
 
@@ -127,13 +127,57 @@ The vector index partition key is the space `pk`, so every search is scoped to o
 - Spaces bucket (private): `accounts/{a}/spaces/{s}/blobs/…` and `…/uploads/…`
 - Content bucket (CDN `/content/*`): `content/accounts/{a}/spaces/{s}/…` — sanitizer output only, SES layout.
 
-**Session:**
-1. The shell (`kb.rhosys.cloud/a/`) logs in with Authress.
-2. Opening a space sends the user to the space URL with a one-time code.
-3. The server verifies the code against the Authress identity and the space permission.
-4. It sets an **HttpOnly, Secure, host-only, SameSite=Lax** cookie holding a short-lived token valid for **that space only**, signed with our KMS key. The upstream session-cookie mechanism is reused (`server/src/router.rs`, `auth_<host>` cookies).
+### Authress login SDK — how it works
 
-Scripts running in the space cannot read the cookie, and it cannot reach other spaces. Whether the space origin is shared or per-tenant is decision **A1** (§10).
+Source: `@authress/login` 2.6.450 (the version SES UI locks), `src/index.js`.
+
+1. **`new LoginClient({ authressApiUrl: 'https://login.rhosys.cloud', applicationId })`**
+   - Sets `enableCredentials = true` when the page is HTTPS, not localhost, and shares the parent domain with the login host (`kb.rhosys.cloud` vs `login.rhosys.cloud` → `rhosys.cloud`) (`index.js:52`, `getMatchingDomainInfo`).
+   - Then every SDK call to `login.rhosys.cloud` uses `credentials: 'include'` (`httpClient.js:104`), so the Authress login session cookie is sent.
+   - On page load it runs `userSessionExists({ backgroundTrigger: true })` unless `skipBackgroundCredentialsCheck` is set (`index.js:56`).
+2. **`authenticate({ redirectUrl, inviteId?, connectionId? })`** (`index.js:780`)
+   - POSTs `/authentication` with a PKCE S256 challenge.
+   - Stores the nonce, code verifier and redirect URL in `localStorage['AuthenticationRequestNonce']`.
+   - Redirects to the Authress login page, which returns to `redirectUrl` with `?code&nonce`.
+3. **`userSessionExists()`**: serialized, collapses duplicate calls.
+   - **Returning from login** (stored nonce matches the URL): exchanges the code at `/authentication/{nonce}/tokens`. It writes the access token with `document.cookie` as `authorization` (`path=/`, `SameSite=Strict`, expiry = token expiry, host-only, **not HttpOnly**), and the ID token into `localStorage['AuthenticationCredentialsStorage']` (`index.js:364`).
+   - **Otherwise**: if a valid identity exists (ID token not expired, and the `authorization` cookie is still present), it returns `true`.
+   - **Otherwise**: `PATCH /session` with credentials (`index.js:406`). This is a silent refresh from the Authress session; it writes a new `authorization` cookie (`index.js:411`).
+4. **`ensureToken()`** (`index.js:852`)
+   - Calls `userSessionExists()`, waits up to 5 s for a session, and returns the `authorization` cookie whose `iss` is the login host.
+   - Returns `null` if the Authress application is configured to keep the access token away from JavaScript (HttpOnly mode, the `enableAccessToToken` messages at `index.js:888`).
+5. **`logout(redirectUrl)`** (`index.js:954`): clears the SDK cookies and localStorage, then `DELETE /session` with credentials, or redirects to `/logout`.
+
+### How SES UI uses it
+
+| Use | Where | Call |
+| --- | --- | --- |
+| Single client | `src/lib/auth.ts` | `new LoginClient({ authressApiUrl: VITE_AUTHRESS_LOGIN_URL, applicationId: VITE_AUTHRESS_APPLICATION_ID })` |
+| Route guard (every `requiresAuth` route) | `src/router/index.ts:210` | `userSessionExists()`; if false → `/login?redirect=<fullPath>` |
+| Login page / OAuth callback | `src/views/LoginView.vue` | `userSessionExists()` (handles `?code`), then `router.replace(redirect)`; else `authenticate({ redirectUrl: location.href })` |
+| API calls | `src/lib/api.ts:153` | `ensureToken()` → `Authorization: Bearer <token>` |
+| WebSocket | `src/composables/useRealtime.ts:124,160` | `ensureToken()` → `?token=` query string; re-sent to the shared worker every 30 s |
+| Identity | `src/composables/useIdentity.ts`, `src/main.ts:82` | `waitForUserSession()`, `getUserIdentity()` |
+| Invites | `src/views/InviteView.vue` | `authenticate({ inviteId, redirectUrl: <base>/login })` |
+| Settings | `src/views/SettingsView.vue` | devices, MFA, `linkIdentity`, `getUserProfile` |
+| Logout | `src/lib/auth.ts` | `logout(redirectUrl)` |
+
+The SES backend authorizer reads only `Authorization: Bearer`. CloudFront's `/api/*` cache policy already forwards the `authorization` cookie.
+
+### KB session (same SDK, same flow as SES)
+
+- **Shell** (`kb.rhosys.cloud/a/`): identical to SES UI — same `LoginClient`, route guard, `LoginView`, `InviteView`, `ensureToken()` + Bearer for `/api/*`, and `?token=` for the WebSocket.
+- **Space pages** (SilverBullet client on the same host): the browser automatically sends the SDK's host-only `authorization` cookie with every same-host request, including the client's `fetch`, its service-worker sync and `EventSource`. **No SilverBullet client change.**
+- **Server** (Rust): our dispatch layer, async and run before the upstream router:
+  1. Takes the Authress JWT from the `authorization` cookie, or from `Authorization: Bearer` for Android.
+  2. Verifies it against the `login.rhosys.cloud` JWKS (cached per instance).
+  3. Checks the Authress permission on `accounts/{a}/spaces/{s}`.
+  4. Puts the result in a request extension, which our sync `RequestAuthorizer` reads.
+- **Keeping the cookie fresh inside a space:** the SDK only refreshes on `userSessionExists()`, and the SilverBullet page doesn't load the SDK. Two pieces:
+  1. Inject a small script through upstream's `additional_head_html` hook (`ServerState.additional_head_html`, `SB_HEAD_HTML`). It creates the same `LoginClient` and calls `userSessionExists()` on load, on `visibilitychange`, and shortly before token expiry. This is a silent `PATCH /session` that rewrites the cookie in place. No client change.
+  2. Fallback when the Authress session itself is gone: `401` + `Location: /a/login?redirect=<space path>`. The KB `LoginView` must `location.assign()` paths outside the Vue router base; SES's `router.replace()` only handles in-app paths.
+
+Whether the token is exposed to space scripts is decision **A1** (§10).
 
 ---
 
@@ -149,7 +193,7 @@ Mirrors SES `deploy/`, with the same conventions:
 | File | Contents |
 | --- | --- |
 | `providers.tf`, `variables.tf`, `config.tf` | As SES. Zone `kb.rhosys.cloud`, `service_name = "knowledge-base"`. |
-| `encryption.tf` | Authress service-client Ed25519 KMS key; session-signing key. |
+| `encryption.tf` | Authress service-client Ed25519 KMS key, as SES. |
 | `api.tf` | HTTP API + Lambda authorizer for `/api/*` (shell management API, Bearer header). Space routes `ANY /accounts/{a}/spaces/{s}/{proxy+}` are cookie-authenticated **inside** the server (`RequestAuthorizer`), so they have no API GW authorizer. WebSocket API + authorizer. Regional ACM cert + custom domains. |
 | `cdn.tf` | CloudFront as SES (`/a/*`, `/a/assets/*`, `/pr/*`, `/api/*`, `/.well-known/*`, `/content/*`, landing default), plus space routing per A1. Client bundle (`/.client/*`) cached at CloudFront by fork version. |
 | `compute.tf` | Main Lambda: **Rust**, `provided.al2023`, `production` alias, shared log group, IAM (DynamoDB, spaces/content S3, SQS, Bedrock Titan, KMS, WebSocket manage, invoke sanitizer). |
@@ -251,8 +295,8 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### A. Security / tenancy
 | # | Finding | Status |
 | --- | --- | --- |
-| A1 | **Same-origin scripts.** SilverBullet runs Space Lua and plugs from space files in every viewer's browser. Its docs say writers must be trusted and untrusted parties need "their own space, on its own (sub)domain" (`docs/Administration/Server/Security.md`). On one origin (`kb.rhosys.cloud/...`), a writer in any space can run code as anyone who opens it. Options: **(a)** per-account origin `{accountId}.kb.rhosys.cloud` (accounts isolated; spaces in an account share an origin), **(b)** per-space origin `{spaceId}.kb.rhosys.cloud`, **(c)** single origin (unsafe for multi-tenant). (a)/(b) need a wildcard cert, wildcard DNS and a CloudFront alias, and change the "path only" tenancy. | **D** |
-| A2 | Authress tokens are valid for all of a user's accounts. They must never be readable by space pages: use an HttpOnly, space-scoped cookie (§4). | P |
+| A1 | **Space scripts can read the user's token.** SilverBullet runs Space Lua and plugs from space files in every viewer's browser. Its docs say writers must be trusted, and untrusted parties need "their own space, on its own (sub)domain" (`docs/Administration/Server/Security.md`). The SDK's `authorization` cookie is written by JavaScript (`index.js:364,411`), so it is readable by any script on that host. It holds the user's Authress token, which our API accepts for **every** account the user belongs to. So a writer in account X can take the token of anyone who opens X's space and use it against that user's other accounts. A per-account or per-space **subdomain alone does not fix this**: the SDK running on that subdomain would write the same full-scope token there. Options: **(a)** accept it (all members of all accounts are mutually trusted); **(b)** Authress application HttpOnly mode (`enableAccessToToken` off). Then `ensureToken()` returns `null`, so the shell must also call `/api/*` with the cookie instead of Bearer (differs from SES). Where Authress sets that cookie is server-side behaviour, to **verify** in Authress docs. **(c)** Disable Space Lua and plugs (removes most of SilverBullet's value). | **D** |
+| A2 | Authress tokens are not account-scoped. Permission checks per request on `accounts/{a}/spaces/{s}` are mandatory on every route (Authress `authz` pattern, as SES). | P |
 | A3 | No "can edit but can't script" role exists upstream. We offer `read` / `write` per space only. | **D** (confirm acceptable) |
 | A4 | `/.proxy` = server-side fetch of arbitrary URLs (SSRF) and is used by Lua `net.proxyFetch`. Off, or only via the sanitizer Lambda. | **D** |
 | A5 | Client-side encryption (`enableClientEncryption`) makes server-side search impossible. Plan: off. | **D** |
@@ -286,9 +330,11 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### D. Auth integration
 | # | Finding | Status |
 | --- | --- | --- |
-| D1 | The SilverBullet client never sends a Bearer header in the browser. Space routes authenticate via cookie inside the server, not the API GW authorizer. | P |
-| D2 | Session expiry → `401` + `Location` → shell re-login → back. Must also work for service-worker sync errors (`auth-error` broadcast). | V |
+| D1 | The SilverBullet client never sends a Bearer header in the browser. Space routes authenticate inside the server with the `authorization` cookie, not with the API GW authorizer (which in SES reads only `$request.header.Authorization`). | P |
+| D2 | The token expires while a user stays inside a space. Head-injected `userSessionExists()` refresh, with `401` → `/a/login?redirect=` as fallback (§4). Verify that the service worker's `auth-error` broadcast also follows the redirect. | V |
 | D3 | `/.accounts` (members list) would call Authress per request → cache it. | P |
+| D4 | `authorization` cookie is `SameSite=Strict` and host-only (`index.js:364`). The space and the shell must be on the **same host** for the space to receive it without its own SDK login. A subdomain per account (A1) would need the SDK login flow to run on each subdomain. | P |
+| D5 | Android has no browser cookie. It uses Authress OAuth + PKCE and sends `Authorization: Bearer`. The server accepts both cookie and Bearer. | P |
 
 ### E. Infra / CI / Android
 | # | Finding | Status |
