@@ -1,239 +1,302 @@
 # Knowledge Base — Plan
 
-Multi-tenant knowledge base built from [SilverBullet](https://github.com/silverbulletmd/silverbullet) (MIT), deployed with the same infrastructure expectations as `SES-Email-Adapter` (backend) and `SES-Email-Adapter-UI` (web).
+Multi-tenant knowledge base built on [SilverBullet](https://github.com/silverbulletmd/silverbullet) (MIT), deployed with the same infrastructure expectations as `SES-Email-Adapter` (backend) and `SES-Email-Adapter-UI` (web).
+
+Source references below are to upstream `silverbulletmd/silverbullet` @ `203394e` (v3.0.1).
 
 | Repo | Role | SES equivalent |
 | --- | --- | --- |
-| `knowledge-base-repository` | Backend service + **all** AWS infra (Tofu) | `SES-Email-Adapter` |
-| `knowledge-base-ui` | Web app (Vue 3 shell + SilverBullet client), landing page | `SES-Email-Adapter-UI` |
+| `knowledge-base-repository` | Fork of SilverBullet (Rust server + TS client) + our AWS adapters + **all** AWS infra (Tofu) | `SES-Email-Adapter` |
+| `knowledge-base-ui` | Vue 3 shell (login, accounts, spaces, settings) + landing page | `SES-Email-Adapter-UI` |
 | `knowledge-base-android` (to be created) | Native Kotlin Android app | — |
 
 ---
 
-## 1. Decisions
+## 1. Decisions so far
 
 | # | Topic | Decision |
 | --- | --- | --- |
-| 1 | Domain | `kb.rhosys.cloud`. Route53 zone already exists; looked up as a data source. |
-| 2 | AWS | Separate AWS account, `eu-central-1`. Bootstrap identical to SES (see §10). |
-| 3 | `service_name` | `knowledge-base` (resource names). Tofu state key stays `knowledge-base-repository/terraform.tfstate` (repo name, as in SES). |
-| 4 | Auth | Authress at `login.rhosys.cloud`, **new** KB application ID. |
-| 5 | Runtime | Lambda only. Node 24, one main Lambda (ADR-003 pattern) behind API Gateway. |
-| 6 | Data | **DynamoDB only.** No Aurora/VPC. |
-| 7 | Search | DynamoDB native vector search (GA Aug 2026), Titan Embed Text v2 (1024d) via Bedrock. |
-| 8 | Tenancy | Account ID in the URL path, as in SES: `/api/accounts/{accountId}/...`. `ACCT#{accountId}` in DynamoDB PKs, `accounts/{accountId}/` in S3 prefixes. |
-| 9 | URL layout | Exactly SES: `/` landing, `/a/` app, `/pr/<slug>/` previews, `/api/*`, `/content/*`, `/.well-known/*`, `wss.kb.rhosys.cloud`. |
-| 10 | WebSocket | Yes — API GW WebSocket API at `wss.kb.rhosys.cloud`, mirroring SES. |
-| 11 | Content sanitizer | Yes — duplicate SES ADR-011 isolated Lambda (§6). |
-| 12 | CI/CD | Mirror SES pipeline, **including** MiniStack integration tests. |
-| 13 | Web | Vue 3 (like SES UI). See `knowledge-base-ui/docs/PLAN.md`. |
-| 14 | Android | Native Kotlin, new repo. Plan only for now (§9). |
+| 1 | Domain | `kb.rhosys.cloud`. Route53 zone exists; looked up as a data source. |
+| 2 | AWS | Separate AWS account, `eu-central-1`. Bootstrap identical to SES (§9). |
+| 3 | `service_name` | `knowledge-base`. Tofu state key `knowledge-base-repository/terraform.tfstate`. |
+| 4 | Auth | Authress at `login.rhosys.cloud`, new KB application. |
+| 5 | Runtime | Lambda only. |
+| 6 | Language | **Keep SilverBullet's Rust server.** Add AWS adapters as new crates. No rewrite (§2). |
+| 7 | Data | DynamoDB + S3. No Aurora. |
+| 8 | Search | DynamoDB native vector search, Titan Embed Text v2 (1024d). |
+| 9 | Tenancy | Accounts contain **several spaces**. Account ID and space ID are in paths, PKs and S3 prefixes. |
+| 10 | URL layout | SES layout: `/` landing, `/a/` shell, `/pr/<slug>/`, `/api/*`, `/content/*`, `/.well-known/*`, `wss.`. The **space origin** is still open (§5, A1). |
+| 11 | WebSocket | API GW WebSocket API, mirroring SES. |
+| 12 | Sanitizer | Duplicate SES ADR-011 isolated Lambda (§6). |
+| 13 | File bodies | All file uploads and downloads go via **S3 presigned POST / GET**. |
+| 14 | CI/CD | Mirror SES pipeline, including MiniStack. |
+| 15 | Web | Vue 3 shell, like SES UI. |
+| 16 | Android | Native Kotlin, new repo, plan only (§8). |
+| 17 | Branches | Both repos work on `main`. |
 
 ---
 
-## 2. SilverBullet: what we take, what we replace
+## 2. Why we keep Rust
 
-Facts from the source (`silverbulletmd/silverbullet` @ `203394e`, v3.0.1):
+Nothing requires TypeScript. The upstream server already isolates every part we must replace behind a trait. We implement those traits for AWS and keep the rest unchanged.
 
-- **Server is Rust** (axum). **Client is TypeScript** (Preact + CodeMirror 6, esbuild) with a service worker for offline/sync.
-- The **client** builds the structured Object Index, runs Space Lua and plugs, and renders the editor.
-- The **server** owns file access, auth, conflict reconciliation (3-way merge), full-text + semantic search, Git revisions, and an optional headless-Chrome Lua runtime.
-- The client already supports a **URL prefix** (multi-space mode) and a **Bearer token** (`globalThis.silverbullet.bearerToken`, sent on every request with `X-Sync-Mode: true`).
-
-**Approach:** keep the client, drop the Rust server, re-implement the server's HTTP contract in TypeScript on our Lambda, backed by S3 + DynamoDB, scoped per account.
-
-### Endpoint mapping
-
-Served at `https://kb.rhosys.cloud/api/accounts/{accountId}/<endpoint>`.
-
-| SilverBullet endpoint | Phase | Our implementation |
+| Upstream trait | Where | Our implementation |
 | --- | --- | --- |
-| `GET /.ping` | 1 | Lambda, public route. |
-| `GET /.config` | 1 | Lambda; static config per account (`readOnly`, `indexPage`, `spaceFolderPath = accountId`). |
-| `GET /.fs` (listing) | 1 | DynamoDB query on `ACCT#{accountId}` file-metadata items (not an S3 list). |
-| `GET/HEAD /.fs/*` | 1 | S3 `GetObject`; headers `X-Last-Modified`, `X-Created`, `X-Permission`, `X-Content-Length`, `ETag: "sha256:<hash>"`; honours `X-Get-Meta`. Large files → 302 to presigned S3 GET. |
-| `PUT /.fs/*` | 1 | S3 `PutObject` + metadata item in one conditional DynamoDB write. `If-Match` / `If-None-Match: *` → `412`. Large files → presigned upload (client patch). |
-| `DELETE /.fs/*` | 1 | Same conditional semantics. |
-| `POST /.fs/*` (reconcile), `POST /.merge` | 2 | Port `server-merge` (diff3) to TS. |
-| `GET /.accounts` | 1 | Authress users with access to the account. |
-| `GET /.client/manifest.json` | 1 | Lambda, per-account PWA manifest. |
-| `GET /.client/*` | 1 | **Not** Lambda — client bundle is static, served from the web bucket by the UI repo. |
-| `POST /.logs` | 1 | Lambda → shared CloudWatch log group. |
-| `GET /.events` (SSE) | 2 | Replaced by the WebSocket API (`wss.kb.rhosys.cloud`); client patch. The client's polling backstop covers Phase 1. |
-| `/.search/status`, `/.search/query`, `/.search/related` | 3 | DynamoDB vector index + Titan v2 (§5). |
-| `/.revisions/*` | 4 | S3 object versioning on the spaces bucket. |
-| `/.auth*`, `/.logout`, `/.dashboard/*`, OAuth/MCP | — | **Dropped.** Authress replaces auth and accounts. |
-| `POST /.shell` | — | **Dropped** (remote command execution). |
-| `/.runtime/*` | — | **Dropped** (headless Chrome is not Lambda-compatible). |
-| `* /.proxy/*` | 4 | Only through the isolated sanitizer Lambda (SSRF risk); otherwise dropped. |
+| `SpacePrimitives` + `ConditionalSpacePrimitives` (list, meta, read, write, delete, conditional write/delete) | `server-common/src/types.rs:152`, `server-common/src/space/conditional.rs` | `S3DynamoSpace`: metadata in DynamoDB, bytes in S3. Conditional writes are DynamoDB condition expressions on `sha256`. |
+| `RequestAuthorizer` | `server/src/auth/authorizer.rs:61` | `AuthressAuthorizer`: session verified per §4. |
+| `AccessPolicy`, `IdentityResolver` | `ServerState` fields (`server/src/state.rs`) | Authress permissions on `accounts/{accountId}/spaces/{spaceId}` → `none` / `read` / `write`. |
+| `SearchBackend` | `server-search`, `ServerState.search` | `DynamoVectorSearch`: Bedrock Titan v2 + DynamoDB vector index. |
+| `ServerState.space: Arc<dyn SpacePrimitives>` | `server/src/state.rs:70` | One `ServerState` per space, built on request and cached per warm Lambda instance. |
 
-### Client patch set (owned by `knowledge-base-ui`)
+New crates:
+- `server-aws`: the adapters above.
+- `bin/lambda`: entry point.
+  - Uses the `lambda_http` crate to run the upstream axum router.
+  - Parses `/accounts/{accountId}/spaces/{spaceId}/` from the path, then dispatches to that space's router.
+  - This replaces upstream `multi` mode (`spaces.json` on disk).
 
-Kept as a small, rebased patch set on the upstream client:
+Upstream features turned off on Lambda (no local disk, no long-lived process):
+- file watcher
+- Git revisions
+- headless-Chrome runtime
+- `/.shell`
+- built-in login and dashboard
+- SSR (only used for anonymous public spaces, `server/src/ssr.rs:1`)
+- local ONNX semantic models
 
-1. Space URL = `/api/accounts/{accountId}` (API) while the UI is served from `/a/...`.
-2. Bearer-token refresh hook (Authress tokens expire; upstream reads the token once at boot).
-3. `/.events` SSE → WebSocket subscription.
-4. Large-file upload via presigned S3 POST.
+Exact consequences are listed in §10, B.
 
----
-
-## 3. Multi-tenancy
-
-- **Path**: `/api/accounts/{accountId}/...`. The HTTP authorizer only authenticates the Authress token. Each route checks an Authress permission on `accounts/{accountId}` (SES `authz` pattern). Never trust an account ID that has not been permission-checked.
-- **DynamoDB** (single table `knowledge-base-accounts`, `pk`/`sk`/`gsi1`, as in SES):
-  - `pk = ACCT#{accountId}`, `sk = ACCOUNT` — account record
-  - `pk = ACCT#{accountId}`, `sk = FILE#{path}` — file metadata (`lastModified`, `created`, `size`, `sha256`, `contentType`, `perm`)
-  - `pk = ACCT#{accountId}`, `sk = CHUNK#{path}#{n}` — search chunks + `embedding` (vector index partition key = `pk`, so every search is account-scoped)
-  - `pk = WSCONN#{connectionId}` / `gsi1pk = ACCT#{accountId}` — WebSocket connections
-- **S3**:
-  - spaces bucket (private, versioned): `accounts/{accountId}/space/{path}`
-  - uploads quarantine: `accounts/{accountId}/uploads/{uploadId}`, never served
-  - content bucket (CDN `/content/*`): `content/accounts/{accountId}/...` — sanitizer output only (SES layout)
-- IAM can't enforce prefix-per-tenant inside one Lambda role. Isolation is enforced in code by building every key from the authorized `accountId`, with tests asserting this.
+**Follows from upstream:**
+- The server serves the client bundle, and `/.ping` reports `X-Server-Version`; the client shows "new version available" on mismatch (`server/src/state.rs`, `version`).
+- So the client and server **must be built from the same fork commit**. The SilverBullet client therefore lives in **this** repo, not in `knowledge-base-ui`.
 
 ---
 
-## 4. Backend infrastructure (`deploy/`, OpenTofu)
+## 3. Client integration (explicit)
 
-Mirrors SES `deploy/` file by file. The same conventions apply: `allowed_account_ids`, `default_tags { App = service_name }`, a `us_east_1` provider alias, an S3 backend with `use_lockfile`, `-an` account-regional bucket names, `prevent_destroy` / `deletion_protection` on data stores, and CI-managed Lambda code via `ignore_changes`.
+What the upstream client does today, and what we do:
+
+| Client behaviour (source) | Our integration | Client change? |
+| --- | --- | --- |
+| Server URL is `document.baseURI + "/.fs"` (`client/client.ts:526`). The service worker uses its own location (`client/service_worker.ts:66,381`). The server renders `<base href="{host_prefix}/">` (`client/html/index.html:9`). | Each space is served at prefix `/accounts/{accountId}/spaces/{spaceId}`, with `host_url_prefix` set to it. | **No** |
+| Browser auth is **cookie-only**. A Bearer token is only for embedders and is read once (`client/client.ts:538-542`). Service-worker sync passes no token (`client/service_worker.ts:397`). `EventSource` cannot send headers. | Session is an HttpOnly cookie on the space origin (§4). | **No** |
+| On `401`, the client follows the `Location` header (`client/spaces/http_space_primitives.ts:196-206`). | Our server answers `401` + `Location: <shell login URL>?return=<space URL>`. The shell refreshes the Authress session and redirects back. | **No** |
+| Live changes come from `/.events` SSE (`client/realtime_events.ts`). Without it, the client re-probes every 60 s, and the service worker syncs every **20 s** (`client/service_worker/sync_engine.ts:25`). | Phase 1: `/.events` returns `404` → polling. Phase 2: decide between WebSocket push (client change) and a streaming endpoint (§10, B8). | Phase 2 only |
+| File bodies go over `GET` / `PUT /.fs/<path>` (`client/spaces/http_space_primitives.ts:325,361`), from both the editor and the service worker (same class). | Required: presigned S3 (decision 13). Contract below. | **Yes — `HttpSpacePrimitives.readFile` and `writeFile` only** |
+
+### Presigned file contract (the only client change)
+
+**Download**
+1. `GET /.fs/<path>` with request header `X-Presign: 1`.
+2. Server returns `200`, empty body, and today's meta headers (`X-Last-Modified`, `X-Created`, `X-Permission`, `X-Content-Length`, `ETag`), plus `X-Download-Url` (presigned S3 GET, 5 min).
+3. Client fetches that URL without credentials. The S3 bucket CORS allows GET from the space origin.
+
+**Upload**
+1. `POST /.uploads` with `{path, size, sha256, contentType}`. Server returns `{uploadId, url, fields}`: a presigned POST to `accounts/{a}/spaces/{s}/uploads/{uploadId}`, with `content-length-range` = `size`.
+2. Client POSTs the file to S3.
+3. Client sends `PUT /.fs/<path>` with header `X-Upload-Id: <uploadId>`, an empty body, and today's `If-Match` / `If-None-Match`. Server then:
+   - has the **sanitizer** verify size + sha256 of the staged object;
+   - does a DynamoDB conditional commit;
+   - returns meta, as today.
+4. Storage is content-addressed: `accounts/{a}/spaces/{s}/blobs/{sha256}`. A commit only moves the DynamoDB pointer, so concurrent commits cannot leave S3 and DynamoDB disagreeing.
+5. Staged uploads expire via lifecycle. Unreferenced blobs are garbage-collected.
+
+The patch is kept as one commit on our fork's client, rebased on each upstream release.
+
+---
+
+## 4. Tenancy, origin and session
+
+**Model:** Account → Spaces → Files. Authress resources:
+- `accounts/{accountId}` (manage the account)
+- `accounts/{accountId}/spaces/{spaceId}` (`read` | `write`)
+
+**DynamoDB** (single table, `pk` / `sk` / `gsi1`, SES conventions):
+
+| Item | `pk` | `sk` |
+| --- | --- | --- |
+| Account | `ACCT#{a}` | `ACCOUNT` |
+| Space | `ACCT#{a}` | `SPACE#{s}` |
+| File meta | `ACCT#{a}#SPACE#{s}` | `FILE#{path}` |
+| Search chunk + `embedding` | `ACCT#{a}#SPACE#{s}` | `CHUNK#{path}#{n}` |
+| WebSocket connection | `WSCONN#{connectionId}` | — (`gsi1pk = ACCT#{a}#SPACE#{s}`) |
+
+The vector index partition key is the space `pk`, so every search is scoped to one space.
+
+**S3:**
+- Spaces bucket (private): `accounts/{a}/spaces/{s}/blobs/…` and `…/uploads/…`
+- Content bucket (CDN `/content/*`): `content/accounts/{a}/spaces/{s}/…` — sanitizer output only, SES layout.
+
+**Session:**
+1. The shell (`kb.rhosys.cloud/a/`) logs in with Authress.
+2. Opening a space sends the user to the space URL with a one-time code.
+3. The server verifies the code against the Authress identity and the space permission.
+4. It sets an **HttpOnly, Secure, host-only, SameSite=Lax** cookie holding a short-lived token valid for **that space only**, signed with our KMS key. The upstream session-cookie mechanism is reused (`server/src/router.rs`, `auth_<host>` cookies).
+
+Scripts running in the space cannot read the cookie, and it cannot reach other spaces. Whether the space origin is shared or per-tenant is decision **A1** (§10).
+
+---
+
+## 5. Backend infrastructure (`deploy/`, OpenTofu)
+
+Mirrors SES `deploy/`, with the same conventions:
+- `allowed_account_ids`, `default_tags`, `us_east_1` alias
+- S3 backend with `use_lockfile`
+- `-an` account-regional buckets
+- deletion protection on data stores
+- CI-managed Lambda code via `ignore_changes`
 
 | File | Contents |
 | --- | --- |
-| `providers.tf` | aws `~> 6.0` (+ `us_east_1` alias), random, archive; S3 backend; `data "aws_route53_zone" "main" { name = "kb.rhosys.cloud" }` |
-| `variables.tf` | `aws_account_id`, `service_name = "knowledge-base"` |
-| `config.tf` | `primary_region = "eu-central-1"` |
-| `encryption.tf` | `alias/default` KMS lookup; Authress service-client Ed25519 KMS key + public-key output |
-| `api.tf` | HTTP API (dualstack, CORS), Lambda REQUEST authorizer (Authorization header, TTL 3600), public routes `OPTIONS /{proxy+}`, `GET /`, `GET /.well-known/{path+}`, `GET /accounts/{accountId}/.ping`; `$default` → authorizer. WebSocket API + authorizer (`token` query string). Regional ACM cert `api.` + `wss.`; custom domains, `api` mapping key + root mapping; A/AAAA/HTTPS records. |
-| `cdn.tf` | CloudFront (PriceClass_100, ACM us-east-1, `x-origin-verify` secret), origins: web, landing (`/v1`), content, API GW. Behaviours `/a/assets/*`, `/a/*`, `/pr/*`, `/.well-known/*`, `/api/*`, `/content/*`, default landing. SPA-rewrite function (`site_version = "main/2026"`). Web/landing buckets + OAC + policies + lifecycle (`pr/` 30-day expiry). Same cache policies as SES. |
-| `compute.tf` | Shared log group `/aws/lambda/knowledge-base`; main Lambda (nodejs24.x, 1024 MB, stub zip, `production` alias, X-Ray); IAM: logs, DynamoDB, S3 (spaces / uploads / content), SQS, Bedrock `InvokeModel` (Titan v2), KMS, `execute-api:ManageConnections`, invoke sanitizer. SQS → alias event source mapping. |
-| `isolated.tf` | Content-sanitizer Lambda + role with **CloudWatch Logs only** (§6). |
-| `storage.tf` | DynamoDB `accounts` table (PAY_PER_REQUEST, `pk`/`sk`, `gsi1`, TTL, PITR, deletion protection, streams; replica `eu-central-2` as in SES) + vector index on the `embedding` attribute. Spaces bucket (versioned) + uploads bucket. SQS `jobs` queue (indexing, sanitizing). |
-| `content_storage.tf` | Content bucket (`content/` prefix, CDN-served via OAC), lifecycle. |
-| `bedrock.tf` | Titan v2 model access + invocation logging (as in SES `compute.tf`). |
-| `outputs.tf` | Same names as SES where applicable: `lambda_function_name`, `content_sanitizer_function_name`, `cloudfront_distribution_id`, `site_bucket_name`, `landing_bucket_name`, `site_bucket_arn`, `api_gateway_endpoint`, `ws_api_endpoint`, `authress_service_client_public_key`. |
-| `tests/*.tftest.hcl` | Mock-provider plan tests (bucket `-an` naming + length ≤ 63, SPA rewrite, sanitizer IAM is logs-only, `/api/*` routing). |
-| `summarise-destructive-changes.ts` | Copied from SES. |
+| `providers.tf`, `variables.tf`, `config.tf` | As SES. Zone `kb.rhosys.cloud`, `service_name = "knowledge-base"`. |
+| `encryption.tf` | Authress service-client Ed25519 KMS key; session-signing key. |
+| `api.tf` | HTTP API + Lambda authorizer for `/api/*` (shell management API, Bearer header). Space routes `ANY /accounts/{a}/spaces/{s}/{proxy+}` are cookie-authenticated **inside** the server (`RequestAuthorizer`), so they have no API GW authorizer. WebSocket API + authorizer. Regional ACM cert + custom domains. |
+| `cdn.tf` | CloudFront as SES (`/a/*`, `/a/assets/*`, `/pr/*`, `/api/*`, `/.well-known/*`, `/content/*`, landing default), plus space routing per A1. Client bundle (`/.client/*`) cached at CloudFront by fork version. |
+| `compute.tf` | Main Lambda: **Rust**, `provided.al2023`, `production` alias, shared log group, IAM (DynamoDB, spaces/content S3, SQS, Bedrock Titan, KMS, WebSocket manage, invoke sanitizer). |
+| `isolated.tf` | Content-sanitizer Lambda; role has **CloudWatch Logs only**. |
+| `storage.tf` | DynamoDB table + vector index; spaces bucket (CORS for presigned GET/POST, lifecycle on `uploads/`); SQS jobs queue. |
+| `content_storage.tf`, `bedrock.tf`, `outputs.tf`, `tests/*.tftest.hcl`, `summarise-destructive-changes.ts` | As SES. |
 
-**Not carried over from SES:** VPC, Aurora, CodeBuild migrations, SES identities/receipt rules, Step Functions, EventBridge Scheduler, long poller, user-code executor.
+Not carried over: VPC, Aurora, CodeBuild migrations, SES mail, Step Functions, Scheduler, long poller, user-code executor.
 
-**Risk:** confirm the `hashicorp/aws` provider supports DynamoDB vector indexes before writing `storage.tf`. If it doesn't, use a `terraform_data` + AWS CLI stopgap (same pattern as SES `bedrock.tf`) until it does.
-
-### Code layout (`src/`)
-
-Mirrors SES:
-
-- `handler.ts`: entry
-- `create-handler.ts`: dispatch for HTTP/WS authorizers, API, WS, SQS
-- `composite-root.ts`
-- `api/`: Hono + `@hono/zod-openapi`, `CF_ORIGIN_SECRET` check, Authress auth/authz, `wellKnownApi` with `/.well-known/api-catalog`
-- `space/`: SilverBullet fs contract
-- `search/`
-- `isolated/`
-- `logger.ts`, `errors.ts`: neverthrow, per ADR-005
-
-Tooling as in SES: `make.ts` (esbuild + aws-architect, deploys `main` and `content-sanitizer` to the `production` alias), `@authress/eslint-config` with the `void` ban, vitest, and husky `pre-push` (`npm run check` + `tofu test`).
+Build and deploy:
+- `cargo lambda build --release` (main + sanitizer)
+- client bundle built by upstream `npm run build`, embedded as upstream does
+- `make.ts` keeps the SES flow: upload zip, publish `production` alias.
 
 ---
 
-## 5. Search (Phase 3)
+## 6. Isolated content sanitizer (SES ADR-011 duplicate)
 
-1. A `PUT`/`DELETE` on `/.fs/*.md` enqueues an `INDEX` job on SQS (same Lambda consumes it, ADR-003).
-2. The job hands the markdown to the **sanitizer** for parsing/chunking (untrusted content, §6). For attachments (PDF, Office, images), the sanitizer extracts text.
-3. The main Lambda calls Bedrock `amazon.titan-embed-text-v2:0` (1024d) on each chunk and writes `CHUNK#` items with `embedding`. The vector index is partitioned by `pk = ACCT#{accountId}`.
-4. `/.search/status` advertises `natural` mode. `/.search/query` and `/.search/related` run `SearchVectors` within the caller's account partition.
-5. **Open:** `words`/`phrase` modes. DynamoDB has no full-text search. Options: (a) advertise semantic only, (b) keyword filter over chunk text in Lambda, (c) leave to the client's Object Index. Decide in Phase 3.
-
----
-
-## 6. Isolated content sanitizer (duplicate of SES ADR-011)
-
-**Why:** KB content is untrusted (uploads, imported zips, pasted HTML, attachments, fetched URLs). Parsing it must not happen where S3/DynamoDB/Bedrock credentials live.
-
-**Boundary:**
+KB content is untrusted: uploads, imported zips, attachments, and fetched URLs. Parsing it must not happen where S3, DynamoDB and Bedrock credentials live.
 
 ```
-Main Lambda (full IAM)                       Content Sanitizer (logs-only IAM)
-──────────────────────                       ─────────────────────────────────
-presigned GET  (uploads/… or space file) ──► fetch bytes
-presigned POST (content/accounts/{id}/…) ──► upload sanitized derivatives
-                                             parse markdown/HTML, sanitize HTML,
-                                             decode images, unzip imports,
-                                             extract text (PDF/Office), chunk
-                                  ◄───────── { text, chunks[], assets[], issues[] }
+Main Lambda (full IAM)                      Content Sanitizer (logs-only IAM)
+──────────────────────                      ─────────────────────────────────
+presigned GET  (staged upload / blob)  ───► fetch bytes
+presigned POST (content/accounts/…)    ───► upload sanitized derivatives
+                                            verify size + sha256 of uploads,
+                                            parse markdown/HTML, sanitize HTML,
+                                            decode/re-encode images, unzip
+                                            imports, extract text (PDF/Office),
+                                            chunk for embeddings
+                                 ◄───────── { sha256, size, text, chunks[], assets[], issues[] }
 ```
 
-**What lives in `src/isolated/`:** markdown/HTML parsing, HTML sanitization (`dompurify`, `happy-dom`), image decoding/re-encoding, ZIP import (`jszip`), PDF/Office text extraction, chunking for embeddings. The `/.proxy` URL fetch (Phase 4) also runs here.
+**Enforcement** (four layers, as SES):
+1. `CLAUDE.md` rule.
+2. Banned parsing/hashing crates outside `sanitizer/` (`cargo deny` or a test that greps `Cargo.toml` dependencies per crate).
+3. A test that fails if the main Lambda crate graph includes a banned crate.
+4. IAM: the sanitizer role has logs only. Data enters only via presigned URLs and leaves only via the response or presigned POST.
 
-**Enforcement (same four layers as SES):**
-
-1. `CLAUDE.md` rule — parsing only in `src/isolated/`.
-2. ESLint `no-restricted-imports` banning the parsing libraries outside `src/isolated/`.
-3. Unit test (acorn) failing if any non-isolated file imports a banned library.
-4. IAM — sanitizer role has only `logs:CreateLogStream` / `logs:PutLogEvents`. Data reaches it only via presigned URLs and leaves only via its response payload or presigned POST.
-
-Write as `docs/adr/001-content-sanitizer-security-boundary.md` in Phase 1.
+Written as `docs/adr/001-content-sanitizer-security-boundary.md` in Phase 0.
 
 ---
 
-## 7. CI/CD (`.github/workflows/build.yml`)
+## 6a. Search
 
-Copied from SES with KB names:
-
-- `env`: `AWS_DEFAULT_REGION=eu-central-1`, `STATE_BUCKET=rhosys-opentofu-${{ secrets.AWS_ACCOUNT_ID }}-eu-central-1`, `STATE_KEY=${{ github.event.repository.name }}/terraform.tfstate`, `TF_VAR_aws_account_id`.
-- `.github/actions/setup`: Node 24, OpenTofu 1.12.0, OIDC `GitHubActionsRole`, `npm ci`.
-- **pr_validate**: merge base, `npm test`, `tofu init` + `plan`.
-- **mirror_ministack** + **integration_test**: MiniStack from GHCR, full `deploy/*.tf` apply via a transformer (`tests-integration/infrastructure/`), then API round-trip tests (`.fs` PUT/GET/list/DELETE per account, cross-account denial, sanitizer invoke).
-- **prod_build_and_plan**: build, `npm run check`, plan, destructive-change detection + summary, tf-summarize, artifacts.
-- **prod_deploy**: `needs: [prod_build_and_plan, integration_test]`, environment `dangerous-infrastructure-deployment` or `production-auto`, apply, `npm run deploy`, deployment summary.
-- No LLM classifier job.
+1. A commit of a `.md` file enqueues an `INDEX` job on SQS.
+2. The sanitizer chunks the file (upstream chunker reused).
+3. The main Lambda embeds the chunks with Titan v2 and writes `CHUNK#` items.
+4. `/.search/status` advertises the `natural` mode. `/.search/query` and `/.search/related` run inside the space partition.
 
 ---
 
-## 8. Phases
+## 7. CI/CD and phases
+
+CI is the SES `build.yml` with the KB names. Changes:
+- Rust toolchain + `cargo-lambda` in `.github/actions/setup`
+- `cargo test` + `cargo clippy` added to `npm test` / `check`
+- MiniStack integration tests:
+  - `.fs` contract per space
+  - cross-space and cross-account denial
+  - presigned upload/download
+  - sanitizer invoke
 
 | Phase | Deliverable | Done when |
 | --- | --- | --- |
-| **0 — Infra skeleton** | `deploy/` (§4, without search), Lambda hello-world (`/.well-known/api-catalog`, `/.ping`, authorizer), sanitizer stub, CI (§7), MiniStack provisioning, `CLAUDE.md`, ADR-001. UI repo deploys a Vue 3 placeholder to `/a/`. | `https://kb.rhosys.cloud/a/` loads; authenticated `/api/accounts/{id}/.ping` returns 200; integration tests green. |
-| **1 — SilverBullet core** | fs contract (§2, Phase 1 rows), account-scoped storage (§3), client patches 1, 2 and 4, SilverBullet client served at `/a/`. | A user edits pages in their account, offline sync works, and another account can't read them (tested). |
-| **2 — Collaboration** | Reconcile / `/.merge` (diff3 port), WebSocket change events (client patch 3). | Two clients editing the same page converge; changes appear live. |
-| **3 — Search** | Vector index, SQS indexing pipeline via sanitizer, `/.search/*`. | Semantic search returns only own-account results. |
-| **4 — Extras** | Revisions (S3 versioning), `/.proxy` via sanitizer, attachment text extraction. | — |
-| **5 — Android** | §9. | Play internal track build. |
+| 0 | Fork imported, Tofu skeleton, Lambda serving `/.ping` for a hard-coded space, sanitizer stub, CI, ADR-001. Shell placeholder at `/a/`. | Pipeline green; `/.ping` via CloudFront. |
+| 1 | `S3DynamoSpace`, Authress session, space dispatch, presigned client change, account/space management API + shell UI. | A user edits a space; other spaces and accounts are refused (tested). |
+| 2 | Live updates (B8 decision), reconcile/merge verified across Lambda instances. | Two browsers converge. |
+| 3 | Search. | Results scoped to the space. |
+| 4 | Revisions, proxy (via sanitizer), attachment text extraction. | — |
+| 5 | Android (§8). | Play internal track. |
 
 ---
 
-## 9. Android (native Kotlin) — `knowledge-base-android`
+## 8. Android (native Kotlin) — `knowledge-base-android`
 
-- Kotlin + Jetpack Compose, minSdk 26, Gradle KTS, version catalog.
-- Auth: Authress OAuth 2.0 + PKCE via AppAuth (custom tab), same KB application ID; tokens in EncryptedSharedPreferences / Keystore.
-- Data: talks to the same SilverBullet contract (`/api/accounts/{accountId}/.fs`, `/.search/*`) plus the WebSocket for change events. Local Room cache for offline reading and editing, using the same `If-Match` conflict semantics as the web client.
-- Markdown editing/rendering: CommonMark-based. Space Lua and plugs are **not** supported natively — scope is read/edit/search/attachments.
-- Push: FCM (SES already has an FCM deliverer to copy) — later.
-- CI: GitHub Actions — lint, unit tests, `assembleRelease`, signed AAB to the Play internal track (Gradle Play Publisher).
-- `/.well-known/assetlinks.json` served by the backend for App Links (`kb.rhosys.cloud/a/...` opens the app).
+- Kotlin + Jetpack Compose. Authress OAuth + PKCE (AppAuth). Tokens in Keystore.
+- Uses the same space HTTP contract (`/.fs` listing, presigned GET/POST, conditional writes, `/.search/*`). Room cache for offline use.
+- **Limitation from upstream:** queries, Space Lua and plugs run only in the SilverBullet web client. Native Android renders static markdown; dynamic blocks do not render (§10, E6).
+- `/.well-known/assetlinks.json` for App Links. FCM later.
 
 ---
 
-## 10. Prerequisites (same expectations as SES, in the KB AWS account)
+## 9. Prerequisites (KB AWS account, same pattern as SES)
 
-- OIDC provider + `GitHubActionsRole` trusting `Rhosys/knowledge-base-repository` and `Rhosys/knowledge-base-ui`.
-- State bucket `rhosys-opentofu-<account>-eu-central-1`.
-- Artifacts bucket `rhosys-deployments-artifacts-<account>-eu-central-1`.
-- Route53 zone `kb.rhosys.cloud` (exists).
-- GitHub: `AWS_ACCOUNT_ID` secret, plus environments `production-auto` and `dangerous-infrastructure-deployment` (with required reviewers) on the backend repo.
-- Authress: new KB application (ID needed); service client registered with the KMS public key after the first apply.
-- Bedrock: Titan Embed v2 model access in `eu-central-1`.
+- OIDC + `GitHubActionsRole` trusting both KB repos.
+- `rhosys-opentofu-<acct>-eu-central-1` (state) and `rhosys-deployments-artifacts-<acct>-eu-central-1` buckets.
+- Zone `kb.rhosys.cloud`.
+- GitHub: secret `AWS_ACCOUNT_ID`; environments `production-auto` and `dangerous-infrastructure-deployment`.
+- Authress KB application. Service client registered with the KMS public key.
+- Bedrock Titan v2 access.
 
 ---
 
-## 11. Open questions / risks
+## 10. Audit — hidden assumptions and issues we would otherwise fix later
 
-1. **Authress KB application ID** — needed for Phase 0.
-2. **One space per account, or many?** The plan assumes one (`/api/accounts/{accountId}/.fs`). Many would add `/spaces/{spaceId}`.
-3. **Lambda payload limits** (6 MB sync) — large `.fs` transfers need presigned S3 (client patch 4).
-4. **DynamoDB vector index in Tofu** — provider support unverified.
-5. **Search `words`/`phrase` modes** without full-text search (§5).
-6. **Upstream drift** — the client patch set must be rebased on each SilverBullet release. Pin a version (start at `3.0.1`).
-7. **API GW WebSocket vs collaboration** — fine for change events. True real-time co-editing (CRDT) would need more.
-8. **MiniStack coverage** — may not emulate DynamoDB vector indexes or Bedrock. The integration transformer may need to stub them, as SES does for unsupported resources.
+Status: **D** = needs your decision · **V** = verify before building · **P** = planned handling.
+
+### A. Security / tenancy
+| # | Finding | Status |
+| --- | --- | --- |
+| A1 | **Same-origin scripts.** SilverBullet runs Space Lua and plugs from space files in every viewer's browser. Its docs say writers must be trusted and untrusted parties need "their own space, on its own (sub)domain" (`docs/Administration/Server/Security.md`). On one origin (`kb.rhosys.cloud/...`), a writer in any space can run code as anyone who opens it. Options: **(a)** per-account origin `{accountId}.kb.rhosys.cloud` (accounts isolated; spaces in an account share an origin), **(b)** per-space origin `{spaceId}.kb.rhosys.cloud`, **(c)** single origin (unsafe for multi-tenant). (a)/(b) need a wildcard cert, wildcard DNS and a CloudFront alias, and change the "path only" tenancy. | **D** |
+| A2 | Authress tokens are valid for all of a user's accounts. They must never be readable by space pages: use an HttpOnly, space-scoped cookie (§4). | P |
+| A3 | No "can edit but can't script" role exists upstream. We offer `read` / `write` per space only. | **D** (confirm acceptable) |
+| A4 | `/.proxy` = server-side fetch of arbitrary URLs (SSRF) and is used by Lua `net.proxyFetch`. Off, or only via the sanitizer Lambda. | **D** |
+| A5 | Client-side encryption (`enableClientEncryption`) makes server-side search impossible. Plan: off. | **D** |
+| A6 | Public or shared-link spaces (anonymous read, SSR) are not planned. | **D** |
+| A7 | Invites, account creation, membership management and billing are not designed yet. | **D** |
+
+### B. SilverBullet server on Lambda
+| # | Finding | Status |
+| --- | --- | --- |
+| B1 | Per-path write locks and expected-write attribution are process-local (`server/src/fs_guard.rs`). Across Lambda instances, correctness must come from DynamoDB conditional writes only. Test concurrent writers. | P |
+| B2 | The `/.help` catalog (`page_watch`) is built in memory from change events, so a cold start rescans the space. Disable it, or persist it to DynamoDB. | **D** |
+| B3 | Revisions are a concrete Git-on-disk engine, not a trait. S3-versioning revisions need an upstream refactor. Off in v1. | P |
+| B4 | Upstream semantic search downloads ONNX models and keeps the index on disk. Replaced (§6a). **No `words`/`phrase` (full-text) backend in DynamoDB.** | **D** |
+| B5 | `SpacePrimitives` is synchronous. AWS SDK calls run blocking inside upstream `spawn_blocking`. | P |
+| B6 | The client bundle is embedded in the binary: cold-start size, and JS served via Lambda unless CloudFront caches `/.client/*`. | V |
+| B7 | Client and server versions must match. UI repo PR previews cannot preview SilverBullet changes, and backend PRs have no preview environment (same as SES). | **D** |
+| B8 | Live updates: API GW HTTP API response streaming for SSE (`/.events`) is unverified. Without it we need WebSocket push, which is a second client change. Polling every 20 s works meanwhile. | **V** / **D** |
+| B9 | Lambda limits: 30 s API GW integration timeout, 15 min max, `/tmp` only. Large reconciles/merges must fit within these. | V |
+
+### C. Storage, cost, scale
+| # | Finding | Status |
+| --- | --- | --- |
+| C1 | Presigned bodies mean every page read or write is 2 requests, and sync of N changed files is 2N. This also applies to small `.md` pages (decision 13 says "all files"). | **D** (confirm all files vs attachments only) |
+| C2 | A presigned POST cannot enforce `If-Match`, hence staging + conditional commit (§3). S3 POST support for a sha256 checksum field is unverified, so the sanitizer re-hashes. | V |
+| C3 | Every open browser fetches the **full `/.fs` listing every 20 s**. That is a Lambda invocation + DynamoDB query per poll per user, and a listing near ~40k files approaches the 6 MB Lambda response limit. Needs listing `ETag`/`304`, or a cached listing object. | P |
+| C4 | Partition per space (`ACCT#{a}#SPACE#{s}`): search across all spaces of an account means a fan-out query. | **D** |
+| C5 | SES copies the DynamoDB table to `eu-central-2` (replica). Same here? Cost and data residency. | **D** |
+| C6 | Account/space deletion must purge S3 blobs, versions, DynamoDB items and vectors (GDPR). No retention/quotas are defined. | **D** |
+| C7 | Bedrock embedding cost per edit (re-embed on every save) → debounce or only re-embed changed chunks. | P |
+
+### D. Auth integration
+| # | Finding | Status |
+| --- | --- | --- |
+| D1 | The SilverBullet client never sends a Bearer header in the browser. Space routes authenticate via cookie inside the server, not the API GW authorizer. | P |
+| D2 | Session expiry → `401` + `Location` → shell re-login → back. Must also work for service-worker sync errors (`auth-error` broadcast). | V |
+| D3 | `/.accounts` (members list) would call Authress per request → cache it. | P |
+
+### E. Infra / CI / Android
+| # | Finding | Status |
+| --- | --- | --- |
+| E1 | SES reads `alias/default` KMS, owned by another repo. It may not exist in the new account. | **V** |
+| E2 | DynamoDB vector index support in the `hashicorp/aws` provider is unverified. | **V** |
+| E3 | MiniStack support for Rust (`provided.al2023`) Lambdas, DynamoDB vector indexes and Bedrock is unverified → may need stubs. | **V** |
+| E4 | aws-architect deploying a Rust zip to the `production` alias is unverified. | **V** |
+| E5 | ADR-003 (one Lambda): the management API (accounts, spaces, invites) goes in the same Rust binary, not a separate Node Lambda. The sanitizer is the only second function, as in SES. | **D** |
+| E6 | Native Android cannot run Space Lua, plugs or queries, so it is not at feature parity with the web. | **D** (confirm scope) |
+| E7 | Upstream drift: fork rebased per release. Our changes are limited to new crates + one client commit. | P |
