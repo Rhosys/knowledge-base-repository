@@ -181,6 +181,23 @@ Whether the token is exposed to space scripts is decision **A1** (§10).
 
 ---
 
+## 4a. Scripts = macros (decided, audit A1)
+
+**Rule:** scripts are macros that run on the page, like a plugin system. They can only call primitives we provide. **A raw HTTP client is never provided.**
+
+**Why it's enforceable:** Space Lua is a tree-walking interpreter in TypeScript (`client/space_lua/parse.ts`, `eval.ts`, `runtime.ts`), with no JavaScript `eval`. A script can only call what its environment exposes: the stdlib modules in `client/space_lua/stdlib/` and the syscalls bridged in `client/space_lua_api.ts`. We own that environment.
+
+**Must be removed from the macro environment:**
+- `js.import` / `js.importFromSpace`: loads arbitrary JavaScript (`docs/Reference/API/js.md`).
+- `http.request` and `net.*` fetch / proxy functions: a raw HTTP client (`docs/Reference/API/http.md`, `net.md`).
+- **User-supplied plugs** (`*.plug.js` in a space): plain JavaScript in Web Workers with `fetch`, which cannot be sandboxed by an interpreter. Only plugs bundled in our build run.
+
+**To do next (Phase 1):**
+- Classify every stdlib module and every syscall exposed to Lua (allow / remove / replace with a scoped primitive), and write the result here.
+- Widget and DOM output that macros render must be HTML-sanitized. A CSP on space pages limits `img-src` / `connect-src` / `script-src` to our own origins, so rendered output can't leak data through resource loads.
+
+---
+
 ## 5. Backend infrastructure (`deploy/`, OpenTofu)
 
 Mirrors SES `deploy/`, with the same conventions:
@@ -295,9 +312,9 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### A. Security / tenancy
 | # | Finding | Status |
 | --- | --- | --- |
-| A1 | **Space scripts can read the user's token.** SilverBullet runs Space Lua and plugs from space files in every viewer's browser. Its docs say writers must be trusted, and untrusted parties need "their own space, on its own (sub)domain" (`docs/Administration/Server/Security.md`). The SDK's `authorization` cookie is written by JavaScript (`index.js:364,411`), so it is readable by any script on that host. It holds the user's Authress token, which our API accepts for **every** account the user belongs to. So a writer in account X can take the token of anyone who opens X's space and use it against that user's other accounts. A per-account or per-space **subdomain alone does not fix this**: the SDK running on that subdomain would write the same full-scope token there. Options: **(a)** accept it (all members of all accounts are mutually trusted); **(b)** Authress application HttpOnly mode (`enableAccessToToken` off). Then `ensureToken()` returns `null`, so the shell must also call `/api/*` with the cookie instead of Bearer (differs from SES). Where Authress sets that cookie is server-side behaviour, to **verify** in Authress docs. **(c)** Disable Space Lua and plugs (removes most of SilverBullet's value). | **D** |
-| A2 | Authress tokens are not account-scoped. Permission checks per request on `accounts/{a}/spaces/{s}` are mandatory on every route (Authress `authz` pattern, as SES). | P |
-| A3 | No "can edit but can't script" role exists upstream. We offer `read` / `write` per space only. | **D** (confirm acceptable) |
+| A1 | **Decided: scripts become macros.** They run on the page like a plugin system and may only call primitives we provide. A raw HTTP client is never provided. See §4a. | **Decided** |
+| A2 | **Decided: never cache.** Authress tokens are not account-scoped, so every request checks Authress for permission on `accounts/{a}/spaces/{s}`, with no caching. Revocation is immediate. Cost: one Authress call per request, including every 20 s sync poll. | **Decided** |
+| A3 | **Decided: add a macro-author role.** Per space: `read`, `write` (page text), `macro-author` (may add or change macros). On every commit, the sanitizer extracts the script-bearing parts of the page and returns their hash. The server compares it with the stored hash and refuses (`403`) a change from a user without `macro-author`. To classify in Phase 1: which constructs count as macros (`space-lua` blocks, inline `${...}` expressions, query blocks, `space-style`). | **Decided** |
 | A4 | `/.proxy` = server-side fetch of arbitrary URLs (SSRF) and is used by Lua `net.proxyFetch`. Off, or only via the sanitizer Lambda. | **D** |
 | A5 | Client-side encryption (`enableClientEncryption`) makes server-side search impossible. Plan: off. | **D** |
 | A6 | Public or shared-link spaces (anonymous read, SSR) are not planned. | **D** |
