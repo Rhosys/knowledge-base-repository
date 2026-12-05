@@ -347,7 +347,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | # | Finding | Status |
 | --- | --- | --- |
 | B1 | **Decided: keep upstream three-way merge (no CRDT).** See §4b. **B8 (server push) is a priority.** | **Decided** |
-| B2 | The `/.help` catalog (`page_watch`) is built in memory from change events, so a cold start rescans the space. Disable it, or persist it to DynamoDB. | **D** |
+| B2 | **Decided: later.** `/.help` returns `404` for now. It will come from the same per-space index / unified RAG store we build for search (§6a, B4), not from an in-memory scan. | **Decided** |
 | B3 | Revisions are a concrete Git-on-disk engine, not a trait. S3-versioning revisions need an upstream refactor. Off in v1. | P |
 | B4 | Upstream semantic search downloads ONNX models and keeps the index on disk. Replaced (§6a). **No `words`/`phrase` (full-text) backend in DynamoDB.** | **D** |
 | B5 | `SpacePrimitives` is synchronous. AWS SDK calls run blocking inside upstream `spawn_blocking`. | P |
