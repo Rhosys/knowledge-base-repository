@@ -324,7 +324,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | A4 | **Decided: no generic `/.proxy` endpoint.** Macros are explicitly defined through a plugin system (to be designed, §4a). No generic macro endpoint is assumed. | **Decided** |
 | A5 | **Decided: client-side encryption deleted.** Too complex now, unclear with several users editing at once, and it would break server-side search. Our fork always sends `enableClientEncryption = false` in `BootConfig` (`server-common/src/types.rs`) and removes the option from the client. Note: server-side search itself "may or may not be necessary" (affects §6a and B4). | **Decided** |
 | A6 | **Decided: no anonymous access to the app; publishing is explicit.** A page or space is made public only by explicitly publishing it. It is rendered to static files in S3 and served by a **dedicated CloudFront** on a **separate registrable domain**, not under `rhosys.cloud` or `rhosys.ch`, because the rendered content is untrusted (same reason as `github.io` / `googleusercontent.com`). Rendering parses untrusted markdown, so it runs in the isolated sanitizer (§6). Upstream SSR stays off. Open: the domain name, and when it is built. | **Decided** |
-| A7 | Invites, account creation, membership management and billing are not designed yet. | **D** |
+| A7 | **Decided: copy SES flows, no billing.** Account creation/onboarding, Authress invite links (`InviteView`, `authenticate({ inviteId })`), team invites and membership as SES (`.kiro/specs/account-creation-flow`, `team-invite-flow`). Billing later. | **Decided** |
 
 ### B. SilverBullet server on Lambda
 | # | Finding | Status |
