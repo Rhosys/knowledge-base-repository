@@ -192,6 +192,12 @@ Whether the token is exposed to space scripts is decision **A1** (§10).
 - `http.request` and `net.*` fetch / proxy functions: a raw HTTP client (`docs/Reference/API/http.md`, `net.md`).
 - **User-supplied plugs** (`*.plug.js` in a space): plain JavaScript in Web Workers with `fetch`, which cannot be sandboxed by an interpreter. Only plugs bundled in our build run.
 
+**Macro plugin system (to design, audit A4):**
+- Every macro is explicitly defined through a plugin system. There is no generic endpoint and no generic proxy.
+- **Server-side macros** run automatically on the data, driven by the macro definition and the macro saved in the document or space.
+- **Frontend macros** run only on the page. They may call the same published endpoints through a frontend macro system.
+- Precedent to evaluate: SES runs user code in an isolated Lambda (`src/isolated/user-code-executor.ts`, QuickJS, 128 MB, 1 s, logs-only IAM).
+
 **To do next (Phase 1):**
 - Classify every stdlib module and every syscall exposed to Lua (allow / remove / replace with a scoped primitive), and write the result here.
 - Widget and DOM output that macros render must be HTML-sanitized. A CSP on space pages limits `img-src` / `connect-src` / `script-src` to our own origins, so rendered output can't leak data through resource loads.
@@ -315,7 +321,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | A1 | **Decided: scripts become macros.** They run on the page like a plugin system and may only call primitives we provide. A raw HTTP client is never provided. See §4a. | **Decided** |
 | A2 | **Decided: never cache.** Authress tokens are not account-scoped, so every request checks Authress for permission on `accounts/{a}/spaces/{s}`, with no caching. Revocation is immediate. Cost: one Authress call per request, including every 20 s sync poll. | **Decided** |
 | A3 | **Decided: add a macro-author role.** Per space: `read`, `write` (page text), `macro-author` (may add or change macros). On every commit, the sanitizer extracts the script-bearing parts of the page and returns their hash. The server compares it with the stored hash and refuses (`403`) a change from a user without `macro-author`. To classify in Phase 1: which constructs count as macros (`space-lua` blocks, inline `${...}` expressions, query blocks, `space-style`). | **Decided** |
-| A4 | `/.proxy` = server-side fetch of arbitrary URLs (SSRF) and is used by Lua `net.proxyFetch`. Off, or only via the sanitizer Lambda. | **D** |
+| A4 | **Decided: no generic `/.proxy` endpoint.** Macros are explicitly defined through a plugin system (to be designed, §4a). No generic macro endpoint is assumed. | **Decided** |
 | A5 | Client-side encryption (`enableClientEncryption`) makes server-side search impossible. Plan: off. | **D** |
 | A6 | Public or shared-link spaces (anonymous read, SSR) are not planned. | **D** |
 | A7 | Invites, account creation, membership management and billing are not designed yet. | **D** |
