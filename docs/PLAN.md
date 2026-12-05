@@ -214,7 +214,7 @@ Upstream deliberately does not use CRDT (`docs/Features/Collaboration.md`, marke
 
 On Lambda:
 - Every save is a DynamoDB conditional write on the content hash.
-- A `412` goes to upstream reconcile (`POST /.fs/<path>`), which needs the base version; content-addressed blobs keep it.
+- A `412` goes to upstream reconcile (`POST /.fs/<path>`). The client sends the base text itself (`ReconcileRequest.base_text`, `server-common/src/reconcile.rs`), so merging does not depend on stored history (B3).
 - Reconcile bodies pass through Lambda (6 MB limit; upstream merge limit is 1 MB).
 - Upstream applies remote edits to open editors "within a couple of seconds" only with server push, so **B8 is a priority**.
 - Integration tests cover concurrent writers across Lambda instances.
