@@ -204,6 +204,23 @@ Whether the token is exposed to space scripts is decision **A1** (§10).
 
 ---
 
+## 4b. Concurrent editing (decided, audit B1)
+
+Upstream deliberately does not use CRDT (`docs/Features/Collaboration.md`, marked experimental). Behaviour we keep:
+- Concurrent saves are merged line- and word-aware on the server (`server-common/src/reconcile.rs`, `server-merge`).
+- Real clashes are written with Git-style markers and shown as an edit-conflict widget with both sides + the original, so no text is lost.
+- Binaries (and text over 1 MB) get a sibling `name.conflicted-<hash>.ext` copy.
+- A deletion never silently wins over an edit.
+
+On Lambda:
+- Every save is a DynamoDB conditional write on the content hash.
+- A `412` goes to upstream reconcile (`POST /.fs/<path>`), which needs the base version; content-addressed blobs keep it.
+- Reconcile bodies pass through Lambda (6 MB limit; upstream merge limit is 1 MB).
+- Upstream applies remote edits to open editors "within a couple of seconds" only with server push, so **B8 is a priority**.
+- Integration tests cover concurrent writers across Lambda instances.
+
+---
+
 ## 5. Backend infrastructure (`deploy/`, OpenTofu)
 
 Mirrors SES `deploy/`, with the same conventions:
@@ -329,13 +346,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### B. SilverBullet server on Lambda
 | # | Finding | Status |
 | --- | --- | --- |
-| B1 | **Decided: keep upstream three-way merge (no CRDT).** Upstream deliberately does not use CRDT (`docs/Features/Collaboration.md`, marked experimental). Behaviour we keep:
-  - concurrent saves are merged line- and word-aware on the server (`server-common/src/reconcile.rs`, `server-merge`);
-  - real clashes are written with Git-style markers and shown as an edit-conflict widget with both sides + the original, so no text is lost;
-  - binaries (and text over 1 MB) get a sibling `name.conflicted-<hash>.ext` copy;
-  - a deletion never silently wins over an edit.
-
-  On Lambda: every save is a DynamoDB conditional write on the content hash. A `412` goes to upstream reconcile (`POST /.fs/<path>`), which needs the base version; content-addressed blobs keep it. Reconcile bodies pass through Lambda (6 MB limit; upstream merge limit is 1 MB). Upstream applies remote edits to open editors "within a couple of seconds" only with server push, so **B8 is a priority**. Integration tests cover concurrent writers across instances. | **Decided** |
+| B1 | **Decided: keep upstream three-way merge (no CRDT).** See §4b. **B8 (server push) is a priority.** | **Decided** |
 | B2 | The `/.help` catalog (`page_watch`) is built in memory from change events, so a cold start rescans the space. Disable it, or persist it to DynamoDB. | **D** |
 | B3 | Revisions are a concrete Git-on-disk engine, not a trait. S3-versioning revisions need an upstream refactor. Off in v1. | P |
 | B4 | Upstream semantic search downloads ONNX models and keeps the index on disk. Replaced (§6a). **No `words`/`phrase` (full-text) backend in DynamoDB.** | **D** |
