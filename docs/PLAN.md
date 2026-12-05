@@ -322,7 +322,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | A2 | **Decided: never cache.** Authress tokens are not account-scoped, so every request checks Authress for permission on `accounts/{a}/spaces/{s}`, with no caching. Revocation is immediate. Cost: one Authress call per request, including every 20 s sync poll. | **Decided** |
 | A3 | **Decided: add a macro-author role.** Per space: `read`, `write` (page text), `macro-author` (may add or change macros). On every commit, the sanitizer extracts the script-bearing parts of the page and returns their hash. The server compares it with the stored hash and refuses (`403`) a change from a user without `macro-author`. To classify in Phase 1: which constructs count as macros (`space-lua` blocks, inline `${...}` expressions, query blocks, `space-style`). | **Decided** |
 | A4 | **Decided: no generic `/.proxy` endpoint.** Macros are explicitly defined through a plugin system (to be designed, §4a). No generic macro endpoint is assumed. | **Decided** |
-| A5 | Client-side encryption (`enableClientEncryption`) makes server-side search impossible. Plan: off. | **D** |
+| A5 | **Decided: client-side encryption deleted.** Too complex now, unclear with several users editing at once, and it would break server-side search. Our fork always sends `enableClientEncryption = false` in `BootConfig` (`server-common/src/types.rs`) and removes the option from the client. Note: server-side search itself "may or may not be necessary" (affects §6a and B4). | **Decided** |
 | A6 | Public or shared-link spaces (anonymous read, SSR) are not planned. | **D** |
 | A7 | Invites, account creation, membership management and billing are not designed yet. | **D** |
 
