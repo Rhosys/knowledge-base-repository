@@ -329,7 +329,13 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### B. SilverBullet server on Lambda
 | # | Finding | Status |
 | --- | --- | --- |
-| B1 | Per-path write locks and expected-write attribution are process-local (`server/src/fs_guard.rs`). Across Lambda instances, correctness must come from DynamoDB conditional writes only. Test concurrent writers. | P |
+| B1 | **Decided: keep upstream three-way merge (no CRDT).** Upstream deliberately does not use CRDT (`docs/Features/Collaboration.md`, marked experimental). Behaviour we keep:
+  - concurrent saves are merged line- and word-aware on the server (`server-common/src/reconcile.rs`, `server-merge`);
+  - real clashes are written with Git-style markers and shown as an edit-conflict widget with both sides + the original, so no text is lost;
+  - binaries (and text over 1 MB) get a sibling `name.conflicted-<hash>.ext` copy;
+  - a deletion never silently wins over an edit.
+
+  On Lambda: every save is a DynamoDB conditional write on the content hash. A `412` goes to upstream reconcile (`POST /.fs/<path>`), which needs the base version; content-addressed blobs keep it. Reconcile bodies pass through Lambda (6 MB limit; upstream merge limit is 1 MB). Upstream applies remote edits to open editors "within a couple of seconds" only with server push, so **B8 is a priority**. Integration tests cover concurrent writers across instances. | **Decided** |
 | B2 | The `/.help` catalog (`page_watch`) is built in memory from change events, so a cold start rescans the space. Disable it, or persist it to DynamoDB. | **D** |
 | B3 | Revisions are a concrete Git-on-disk engine, not a trait. S3-versioning revisions need an upstream refactor. Off in v1. | P |
 | B4 | Upstream semantic search downloads ONNX models and keeps the index on disk. Replaced (§6a). **No `words`/`phrase` (full-text) backend in DynamoDB.** | **D** |
