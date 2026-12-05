@@ -348,7 +348,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | --- | --- | --- |
 | B1 | **Decided: keep upstream three-way merge (no CRDT).** See §4b. **B8 (server push) is a priority.** | **Decided** |
 | B2 | **Decided: later.** `/.help` returns `404` for now. It will come from the same per-space index / unified RAG store we build for search (§6a, B4), not from an in-memory scan. | **Decided** |
-| B3 | Revisions are a concrete Git-on-disk engine, not a trait. S3-versioning revisions need an upstream refactor. Off in v1. | P |
+| B3 | **Decided: history = S3 object versioning.** Files are stored path-keyed (`accounts/{a}/spaces/{s}/files/{path}`) in a bucket with **versioning on**; every write is a version. The client **batches/debounces** local changes before writing to the server, to keep versions meaningful (upstream autosaves 1 s after typing stops, `client/content_manager.ts:76`; to verify whether the service-worker sync path already batches). This **replaces the content-addressed `blobs/{sha256}` design in §3**; the commit mechanism is revisited under C1/C2. Still to define: the history UI (upstream `/.revisions/*` contract over `ListObjectVersions`), and retention of old versions (C6). Upstream Git revisions and Git Sync stay off. | **Decided** |
 | B4 | Upstream semantic search downloads ONNX models and keeps the index on disk. Replaced (§6a). **No `words`/`phrase` (full-text) backend in DynamoDB.** | **D** |
 | B5 | `SpacePrimitives` is synchronous. AWS SDK calls run blocking inside upstream `spawn_blocking`. | P |
 | B6 | The client bundle is embedded in the binary: cold-start size, and JS served via Lambda unless CloudFront caches `/.client/*`. | V |
