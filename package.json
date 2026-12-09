@@ -1,0 +1,21 @@
+{
+  "name": "knowledge-base-repository",
+  "version": "0.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "validate:s3-conditional-writes": "tsx scripts/validate-s3-conditional-writes.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1187.0",
+    "@aws-sdk/s3-presigned-post": "^3.1187.0",
+    "@aws-sdk/s3-request-presigner": "^3.1187.0",
+    "@types/node": "^22.20.7",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}
