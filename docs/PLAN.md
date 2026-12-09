@@ -81,7 +81,7 @@ What the upstream client does today, and what we do:
 | Server URL is `document.baseURI + "/.fs"` (`client/client.ts:526`). The service worker uses its own location (`client/service_worker.ts:66,381`). The server renders `<base href="{host_prefix}/">` (`client/html/index.html:9`). | Each space is served at prefix `/accounts/{accountId}/spaces/{spaceId}`, with `host_url_prefix` set to it. | **No** |
 | Browser auth is **cookie-only**. A Bearer token is only for embedders and is read once (`client/client.ts:538-542`). Service-worker sync passes no token (`client/service_worker.ts:397`). `EventSource` cannot send headers. | The Authress SDK's own `authorization` cookie, which the browser sends automatically on same-host requests (§4). | **No** |
 | On `401`, the client follows the `Location` header (`client/spaces/http_space_primitives.ts:196-206`). | Our server answers `401` + `Location: /a/login?redirect=<space path>`. That is the SES `LoginView` flow (§4). | **No** |
-| Live changes come from `/.events` SSE (`client/realtime_events.ts`). Without it, the client re-probes every 60 s, and the service worker syncs every **20 s** (`client/service_worker/sync_engine.ts:25`). | Phase 1: `/.events` returns `404` → polling. Phase 2: decide between WebSocket push (client change) and a streaming endpoint (§10, B8). | Phase 2 only |
+| Live changes come from `/.events` SSE (`client/realtime_events.ts`). Without it, the client re-probes every 60 s, and the service worker syncs every **20 s** (`client/service_worker/sync_engine.ts:25`). | Phase 1: `/.events` returns `404` → polling. Phase 2: WebSocket push (§10, B8): the `EventSource` in `realtime_events.ts` is replaced by a WebSocket. | Phase 2 only |
 | File bodies go over `GET` / `PUT /.fs/<path>` (`client/spaces/http_space_primitives.ts:325,361`), from both the editor and the service worker (same class). | Required: presigned S3 (decision 13). Contract below. | **Yes — `HttpSpacePrimitives.readFile` and `writeFile` only** |
 
 ### Presigned file contract (the only client change)
@@ -301,7 +301,7 @@ CI is the SES `build.yml` with the KB names. Changes:
 | --- | --- | --- |
 | 0 | Fork imported, Tofu skeleton, Lambda serving `/.ping` for a hard-coded space, sanitizer stub, CI, ADR-001. Shell placeholder at `/a/`. | Pipeline green; `/.ping` via CloudFront. |
 | 1 | `S3DynamoSpace`, Authress session, space dispatch, presigned client change, account/space management API + shell UI. | A user edits a space; other spaces and accounts are refused (tested). |
-| 2 | Live updates (B8 decision), reconcile/merge verified across Lambda instances. | Two browsers converge. |
+| 2 | Live updates via WebSocket push (B8), reconcile/merge verified across Lambda instances. | Two browsers converge. |
 | 3 | Search. | Results scoped to the space. |
 | 4 | Revisions, proxy (via sanitizer), attachment text extraction. | — |
 | 5 | Android (§8). | Play internal track. |
@@ -353,7 +353,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | B5 | **Decided: fork the storage interface to async.** `SpacePrimitives` / `ConditionalSpacePrimitives` (`server-common/src/types.rs:152`, `space/conditional.rs`) become async, so S3/DynamoDB calls are awaited directly instead of blocking a thread in `run_blocking`. Scope measured at `203394e`: 11 non-test implementations and 49 non-test files that call them or use `run_blocking` (server, server-common, server-search, server-mcp, server-space-tools, bin). This widens the upstream diff we must rebase per release (E7). Option to evaluate: propose the async change upstream to shrink our fork. | **Decided** |
 | B6 | **Decided: S3 + CloudFront.** At deploy, the editor bundle (`/.client/*`) is published to the web bucket under a per-backend-version prefix. CloudFront serves `/.client/*` from S3. The bundle is not embedded in the Lambda binary. The bundle version must equal the server version. | **Decided** |
 | B7 | **Decided: same as SES.** Backend PRs get no preview environment. SilverBullet changes are tested locally and with MiniStack, and only `main` deploys. The UI repo `/pr/<slug>/` previews cover the shell only. | **Decided** |
-| B8 | Live updates: API GW HTTP API response streaming for SSE (`/.events`) is unverified. Without it we need WebSocket push, which is a second client change. Polling every 20 s works meanwhile. | **V** / **D** |
+| B8 | **Decided: WebSocket push, like SES.** API GW WebSocket API; `WSCONN#` items indexed per space (`gsi1pk = ACCT#{a}#SPACE#{s}`); every successful write does `postToConnection` to that space's connections. Client change: replace the `EventSource` in `client/realtime_events.ts` with a WebSocket. Auth as SES: `?token=` from `ensureToken()` of the head-injected SDK (§4). No SSE; `/.events` returns `404`. | **Decided** |
 | B9 | Lambda limits: 30 s API GW integration timeout, 15 min max, `/tmp` only. Large reconciles/merges must fit within these. | V |
 
 ### C. Storage, cost, scale
