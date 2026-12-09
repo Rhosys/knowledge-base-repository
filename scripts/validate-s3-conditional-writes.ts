@@ -7,38 +7,20 @@
  * this script passes against a real bucket.
  *
  * Usage:
- *   npm run validate:s3-conditional-writes -- --bucket <name> [options]
+ *   npm run validate:s3-conditional-writes -- <bucket>
  *
- * Options:
- *   --bucket <name>         Required. Existing bucket. Every object is written under
- *                           a unique run prefix and deleted at the end.
- *   --profile <name>        AWS CLI profile (else the default credential chain:
- *                           AWS_PROFILE, env vars, SSO, ~/.aws/credentials).
- *   --region <region>       Optional; the bucket's own region is detected.
- *   --prefix <prefix>       Parent prefix for the run (default: kb-s3-validation).
- *   --origin <url>          Also check the bucket's CORS for a browser on this origin
- *                           (e.g. https://kb.rhosys.cloud). Read-only.
- *   --test-bucket-policy    Also check that a bucket policy can require If-Match /
- *                           If-None-Match on presigned PUTs. WRITES A BUCKET POLICY
- *                           (denies unconditional PutObject under the run prefix only)
- *                           and deletes it afterwards. Refused if the bucket already
- *                           has a policy.
- *   --endpoint-url <url>    S3-compatible endpoint (MiniStack, etc.), to dry-run the
- *                           script. Results then say nothing about AWS S3.
- *   --keep                  Do not delete the test objects.
+ * The bucket name is the only input. Credentials and the profile come from the
+ * AWS CLI's default chain; the bucket's region is detected. Everything is
+ * written under a unique `kb-s3-validation/<run>/` prefix and deleted at the end.
+ * If the bucket has no bucket policy, a temporary one is added to test
+ * enforcement (it only denies unconditional PutObject under the run prefix) and
+ * deleted afterwards; a bucket that already has a policy is left untouched.
  *
  * Exit code: 0 = all required assumptions hold, 1 = at least one failed,
  * 2 = usage or setup error.
- *
- * Required permissions on the bucket: s3:ListBucket, s3:ListBucketVersions,
- * s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:DeleteObject,
- * s3:DeleteObjectVersion, s3:GetBucketVersioning, s3:GetEncryptionConfiguration;
- * with --test-bucket-policy also s3:GetBucketPolicy, s3:PutBucketPolicy,
- * s3:DeleteBucketPolicy.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
 import {
   DeleteBucketPolicyCommand,
   DeleteObjectCommand,
@@ -62,36 +44,12 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 // Arguments
 // ---------------------------------------------------------------------------
 
-const { values: args } = parseArgs({
-  options: {
-    bucket: { type: 'string' },
-    profile: { type: 'string' },
-    region: { type: 'string' },
-    prefix: { type: 'string', default: 'kb-s3-validation' },
-    origin: { type: 'string' },
-    'test-bucket-policy': { type: 'boolean', default: false },
-    'endpoint-url': { type: 'string' },
-    keep: { type: 'boolean', default: false },
-    help: { type: 'boolean', short: 'h', default: false },
-  },
-  strict: true,
-});
-
-if (args.help || !args.bucket) {
-  console.log(
-    'Usage: npm run validate:s3-conditional-writes -- --bucket <name> [--profile <p>] [--region <r>] [--prefix <p>]\n' +
-      '       [--origin <url>] [--test-bucket-policy] [--endpoint-url <url>] [--keep]\n' +
-      'See the header of scripts/validate-s3-conditional-writes.ts for details.',
-  );
-  process.exit(args.help ? 0 : 2);
-}
-if (args.profile) {
-  // Read by the SDK's default credential and config chain.
-  process.env.AWS_PROFILE = args.profile;
+const bucket: string = process.argv[2] ?? '';
+if (!bucket || bucket.startsWith('-') || process.argv.length > 3) {
+  console.log('Usage: npm run validate:s3-conditional-writes -- <bucket>');
+  process.exit(2);
 }
 
-const bucket: string = args.bucket;
-const endpointUrl = args['endpoint-url'];
 
 // ---------------------------------------------------------------------------
 // Result recording
@@ -162,24 +120,16 @@ function makeClient(region: string, extra: Partial<S3ClientConfig> = {}): S3Clie
     // PutObject URLs, and every upload with a real body fails.
     requestChecksumCalculation: 'WHEN_REQUIRED',
     responseChecksumValidation: 'WHEN_REQUIRED',
-    ...(endpointUrl ? { endpoint: endpointUrl, forcePathStyle: true } : {}),
     ...extra,
   });
 }
 
 async function resolveBucketRegion(): Promise<string> {
-  const probeRegion = args.region ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
-  if (endpointUrl) {
-    return probeRegion;
-  }
+  const probeRegion = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
   const probe = makeClient(probeRegion, { followRegionRedirects: true });
   try {
     const head = await probe.send(new HeadBucketCommand({ Bucket: bucket }));
-    const region = head.BucketRegion ?? probeRegion;
-    if (args.region && args.region !== region) {
-      console.log(`Note: --region ${args.region} ignored; bucket is in ${region}.`);
-    }
-    return region;
+    return head.BucketRegion ?? probeRegion;
   } catch (e) {
     throw new SetupError(`HeadBucket ${bucket} failed: ${(e as Error).name}: ${(e as Error).message}`);
   } finally {
@@ -196,7 +146,7 @@ const region = await resolveBucketRegion().catch((e: unknown) => {
   process.exit(2);
 });
 const s3 = makeClient(region);
-const runPrefix = `${args.prefix.replace(/\/+$/, '')}/${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(4).toString('hex')}`;
+const runPrefix = `kb-s3-validation/${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(4).toString('hex')}`;
 const key = (name: string): string => `${runPrefix}/${name}`;
 
 async function presignPut(
@@ -227,11 +177,8 @@ async function readBody(objectKey: string): Promise<string> {
 }
 
 async function setup(): Promise<{ versioning: string; encryption: string }> {
-  console.log(`Bucket   ${bucket} (${region})${endpointUrl ? ` via ${endpointUrl}` : ''}`);
+  console.log(`Bucket   ${bucket} (${region})`);
   console.log(`Prefix   ${runPrefix}/`);
-  if (endpointUrl) {
-    console.log('WARNING  --endpoint-url is set: results describe that endpoint, NOT Amazon S3.');
-  }
 
   const creds = await s3.config.credentials();
   console.log(
@@ -407,19 +354,8 @@ async function run(): Promise<void> {
     `${show(p3)} -> ${p3.status === 412 ? 'honoured' : p3.status < 300 ? 'IGNORED: POST cannot detect conflicts' : 'refused'}`,
   );
 
-  // --- Optional: bucket policy enforcement ------------------------------------
-  if (args['test-bucket-policy']) {
-    await testBucketPolicy();
-  } else {
-    record('P1', false, 'SKIP', 'A bucket policy can require If-Match / If-None-Match on presigned PUTs.', 'Not run; pass --test-bucket-policy.');
-  }
-
-  // --- Optional: browser CORS -------------------------------------------------
-  if (args.origin) {
-    await testCors(args.origin, url, page);
-  } else {
-    record('B1', false, 'SKIP', 'Bucket CORS lets a browser send If-Match and read ETag / 412.', 'Not run; pass --origin <url>.');
-  }
+  // --- Bucket policy enforcement (only on a bucket without a policy) ----------
+  await testBucketPolicy();
 }
 
 async function testBucketPolicy(): Promise<void> {
@@ -474,33 +410,7 @@ async function testBucketPolicy(): Promise<void> {
   }
 }
 
-async function testCors(origin: string, url: string, page: string): Promise<void> {
-  const pre = await http('OPTIONS', url, {
-    Origin: origin,
-    'Access-Control-Request-Method': 'PUT',
-    'Access-Control-Request-Headers': 'content-type,if-match,if-none-match',
-  });
-  const allowOrigin = pre.headers.get('access-control-allow-origin');
-  check(
-    'B1',
-    false,
-    pre.status === 200 && !!allowOrigin,
-    `CORS preflight from ${origin} allows PUT with If-Match / If-None-Match / Content-Type.`,
-    `${show(pre)}; allow-origin=${allowOrigin}; allow-headers=${pre.headers.get('access-control-allow-headers')}; allow-methods=${pre.headers.get('access-control-allow-methods')}`,
-  );
-  const etag = (await headEtag(page)) ?? '';
-  const ok = await http('PUT', url, { Origin: origin, 'If-Match': etag }, enc('cors save\n'));
-  const expose = ok.headers.get('access-control-expose-headers') ?? '';
-  check('B2', false, ok.status === 200 && /(^|,\s*)etag(\s*,|$)/i.test(expose), 'A browser can read the new ETag (ETag in Access-Control-Expose-Headers).', `${show(ok)}; expose-headers=${expose || '-'}`);
-  const stale = await http('PUT', url, { Origin: origin, 'If-Match': etag }, enc('cors stale\n'));
-  check('B3', false, stale.status === 412 && !!stale.headers.get('access-control-allow-origin'), 'A browser can read the 412 (CORS headers present on the error).', `${show(stale)}; allow-origin=${stale.headers.get('access-control-allow-origin') ?? '-'}`);
-}
-
 async function cleanup(): Promise<void> {
-  if (args.keep) {
-    console.log(`\nKept test objects under ${runPrefix}/`);
-    return;
-  }
   try {
     for (let round = 0; round < 50; round++) {
       const page = await s3.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: `${runPrefix}/` }));
@@ -534,7 +444,6 @@ function summary(): number {
   } else {
     console.log('Neither unsigned nor signed If-Match behaved as expected: conflict blocking via S3 is not possible as assumed.');
   }
-  if (endpointUrl) console.log('(--endpoint-url was set: this describes that endpoint, not Amazon S3.)');
   console.log(`\n${required.length - failed.length - skipped.length}/${required.length} required passed, ${failed.length} failed, ${skipped.length} skipped.`);
   return failed.length > 0 ? 1 : 0;
 }
