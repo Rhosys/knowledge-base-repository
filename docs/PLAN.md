@@ -28,7 +28,7 @@ Source references below are to upstream `silverbulletmd/silverbullet` @ `203394e
 | 10 | URL layout | SES layout: `/` landing, `/a/` shell, `/pr/<slug>/`, `/api/*`, `/content/*`, `/.well-known/*`, `wss.`. The **space origin** is still open (§5, A1). |
 | 11 | WebSocket | API GW WebSocket API, mirroring SES. |
 | 12 | Sanitizer | Duplicate SES ADR-011 isolated Lambda (§6). |
-| 13 | File bodies | All file uploads and downloads go via **S3 presigned POST / GET**. |
+| 13 | File bodies | **Reads:** CloudFront signed cookies, path-scoped to the space, served from S3. **Writes:** presigned S3 PUT/POST, one URL per file, reused for each save until it expires (audit C1). |
 | 14 | CI/CD | Mirror SES pipeline, including MiniStack. |
 | 15 | Web | Vue 3 shell, like SES UI. |
 | 16 | Android | Native Kotlin, new repo, plan only (§8). |
@@ -85,6 +85,8 @@ What the upstream client does today, and what we do:
 | File bodies go over `GET` / `PUT /.fs/<path>` (`client/spaces/http_space_primitives.ts:325,361`), from both the editor and the service worker (same class). | Required: presigned S3 (decision 13). Contract below. | **Yes — `HttpSpacePrimitives.readFile` and `writeFile` only** |
 
 ### Presigned file contract (the only client change)
+
+> **Superseded by audit B3 (S3 versioning) and C1 (signed-cookie reads, reusable presigned writes).** To be rewritten once C2, C8 and C9 are decided.
 
 **Download**
 1. `GET /.fs/<path>` with request header `X-Presign: 1`.
@@ -359,9 +361,11 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 ### C. Storage, cost, scale
 | # | Finding | Status |
 | --- | --- | --- |
-| C1 | Presigned bodies mean every page read or write is 2 requests, and sync of N changed files is 2N. This also applies to small `.md` pages (decision 13 says "all files"). | **D** (confirm all files vs attachments only) |
-| C2 | A presigned POST cannot enforce `If-Match`, hence staging + conditional commit (§3). S3 POST support for a sha256 checksum field is unverified, so the sanitizer re-hashes. | V |
+| C1 | **Decided: reads via CloudFront signed cookies; writes via presigned PUT/POST.** Reads: cookies scoped to `/accounts/{a}/spaces/{s}/`; CloudFront serves the file from S3 with no Lambda. Writes: the client gets one presigned URL per file and reuses it for every save while editing. Verified: a presigned URL works any number of times until it expires, and its lifetime is capped by the signing credentials (the Lambda role's are temporary). Anyone holding it can write until it expires, even after their access is revoked. Consequences: C2, C8, C9. | **Decided** |
+| C2 | **Direct S3 breaks upstream conflict detection.** The client only sends `If-Match` when the ETag is `"sha256:…"` (`client/spaces/revision.ts:16`). S3 ETags are MD5 (SSE-S3) or opaque (SSE-KMS), so it would send no `If-Match` and silently overwrite. Reads also need `X-Last-Modified` / `X-Permission` (`client/lib/util.ts:32`), which S3 does not send. S3 docs: `PutObject` supports `If-Match`; POST Object is not listed. **Unverified:** whether S3 honours an *unsigned* `If-Match` on a presigned PUT. If it must be signed, the URL is tied to one ETag and cannot be reused. 2 MB cap (B9): a POST policy has `content-length-range`; a PUT can only sign one exact length. | **D** / **V** |
 | C3 | Every open browser fetches the **full `/.fs` listing every 20 s**. That is a Lambda invocation + DynamoDB query per poll per user, and a listing near ~40k files approaches the 6 MB Lambda response limit. Needs listing `ETag`/`304`, or a cached listing object. | P |
+| C8 | Writes bypass Lambda (C1), so the WebSocket push (B8), the DynamoDB listing, search indexing and the sanitizer must be triggered by S3 events → Lambda. This adds latency to the push. | **D** |
+| C9 | Files are served by CloudFront on the app's own origin (`kb.rhosys.cloud`). An uploaded `.html` / `.svg` would run as the app (stored XSS). Needs `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a CSP `sandbox` on file responses, or a separate file domain. | **D** |
 | C4 | Partition per space (`ACCT#{a}#SPACE#{s}`): search across all spaces of an account means a fan-out query. | **D** |
 | C5 | SES copies the DynamoDB table to `eu-central-2` (replica). Same here? Cost and data residency. | **D** |
 | C6 | Account/space deletion must purge S3 blobs, versions, DynamoDB items and vectors (GDPR). No retention/quotas are defined. | **D** |
