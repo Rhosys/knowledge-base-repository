@@ -354,7 +354,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | B6 | **Decided: S3 + CloudFront.** At deploy, the editor bundle (`/.client/*`) is published to the web bucket under a per-backend-version prefix. CloudFront serves `/.client/*` from S3. The bundle is not embedded in the Lambda binary. The bundle version must equal the server version. | **Decided** |
 | B7 | **Decided: same as SES.** Backend PRs get no preview environment. SilverBullet changes are tested locally and with MiniStack, and only `main` deploys. The UI repo `/pr/<slug>/` previews cover the shell only. | **Decided** |
 | B8 | **Decided: WebSocket push, like SES.** API GW WebSocket API; `WSCONN#` items indexed per space (`gsi1pk = ACCT#{a}#SPACE#{s}`); every successful write does `postToConnection` to that space's connections. Client change: replace the `EventSource` in `client/realtime_events.ts` with a WebSocket. Auth as SES: `?token=` from `ensureToken()` of the head-injected SDK (§4). No SSE; `/.events` returns `404`. | **Decided** |
-| B9 | Lambda limits: 30 s API GW integration timeout, 15 min max, `/tmp` only. Large reconciles/merges must fit within these. | V |
+| B9 | **Decided: cap `.md` at 2 MB.** The server rejects larger `.md` writes with `413`, so a reconcile request (base text + client text) always fits in Lambda's 6 MB payload and 30 s timeout. Attachments are not capped by this; their transfer path is decided under C1/C2. | **Decided** |
 
 ### C. Storage, cost, scale
 | # | Finding | Status |
