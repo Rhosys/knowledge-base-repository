@@ -368,7 +368,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | C9 | Files are served by CloudFront on the app's own origin (`kb.rhosys.cloud`). An uploaded `.html` / `.svg` would run as the app (stored XSS). Needs `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a CSP `sandbox` on file responses, or a separate file domain. | **D** |
 | C4 | **Decided: search is per space only.** Partition stays per space (`ACCT#{a}#SPACE#{s}`); no cross-space fan-out. | **Decided** |
 | C5 | **Decided: mirror SES + S3 CRR.** DynamoDB global table replica in `eu-central-2` (as SES), plus S3 cross-region replication of the files bucket to `eu-central-2`, all versions included (needs versioning on both buckets, B3). Deletes and purges (C6) must also reach the replica. | **Decided** |
-| C6 | Account/space deletion must purge S3 blobs, versions, DynamoDB items and vectors (GDPR). No retention/quotas are defined. | **D** |
+| C6 | **Decided (retention): versions kept 5 years.** S3 lifecycle `NoncurrentVersionExpiration` = 1826 days on the files bucket and its `eu-central-2` replica (C5); expired delete markers are removed. **Still open:** purge on account/space deletion (S3 versions in both regions, DynamoDB items, vectors). | **Decided** / **D** |
 | C7 | Bedrock embedding cost per edit (re-embed on every save) → debounce or only re-embed changed chunks. | P |
 
 ### D. Auth integration
