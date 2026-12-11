@@ -369,7 +369,7 @@ Status: **D** = needs your decision · **V** = verify before building · **P** =
 | C4 | **Decided: search is per space only.** Partition stays per space (`ACCT#{a}#SPACE#{s}`); no cross-space fan-out. | **Decided** |
 | C5 | **Decided: mirror SES + S3 CRR.** DynamoDB global table replica in `eu-central-2` (as SES), plus S3 cross-region replication of the files bucket to `eu-central-2`, all versions included (needs versioning on both buckets, B3). Deletes and purges (C6) must also reach the replica. | **Decided** |
 | C6 | **Decided.** Retention: versions kept 5 years (S3 lifecycle `NoncurrentVersionExpiration` = 1826 days on the files bucket and its `eu-central-2` replica, C5; expired delete markers removed). Account/space deletion: **not offered yet.** The API routes and UI exist, but the API returns `501 Not Implemented` and logs a TRACK (SES convention) on every attempt. The purge design comes later. | **Decided** |
-| C7 | Bedrock embedding cost per edit (re-embed on every save) → debounce or only re-embed changed chunks. | P |
+| C7 | **Decided: async whole-page embedding via SQS FIFO.** Each save enqueues a message to a FIFO queue with `MessageGroupId = {accountId}#{spaceId}#{path}`, so one page's jobs run in order. The queue delay is the maximum: 900 s (15 min). FIFO queues allow a queue-level delay only, not a per-message one. The worker embeds the page's **current** S3 version and skips the job if that version's hash is already embedded, so a burst of saves costs one embedding. `MessageDeduplicationId` = group id + S3 version id. Saves go straight to S3 (C1), so the S3-event Lambda (C8) enqueues. | **Decided** |
 
 ### D. Auth integration
 | # | Finding | Status |
